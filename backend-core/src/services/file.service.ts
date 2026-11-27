@@ -1,76 +1,46 @@
-import { Injectable, Logger } from '@nestjs/common';
-import archiver from 'archiver';
+import { uploadArchive } from '@helpers/archive.helper';
+import { ENVIRONMENT, Environment } from '@helpers/environment';
+import { Inject, Injectable, Logger } from '@nestjs/common';
+import { existsSync } from 'fs';
 import Client from 'ssh2-sftp-client';
-import { pipeline } from 'stream/promises';
-import { cleanupDirectory, connectToTarget, ensureDirectory, generateFileName, getFileSize } from '../helpers/helpers';
-import { Result } from '../helpers/result';
+import { ArchiveSource } from './archive-source';
+import { TargetService } from './target.service';
 
+/** Zips local directories (`FILE_PATHS`, each `<name>:<path>`) into one archive. */
 @Injectable()
-export class FileService {
-  private readonly logger = new Logger(FileService.name);
+export class FileService extends ArchiveSource {
+  protected readonly logger = new Logger(FileService.name);
+  protected readonly name = 'File';
+  protected readonly folder = 'file';
+  protected readonly fileExtension = 'zip';
 
-  public async run(): Promise<Result | undefined> {
-    this.logger.log('Running backup process FILE...');
-
-    const { FILE_PATHS } = process.env;
-
-    if (!FILE_PATHS) {
-      this.logger.warn('FILE_PATHS is not set, skipping backup...');
-      return undefined;
-    }
-
-    const directory = `${process.env.TARGET_DIRECTORY}/file`;
-
-    try {
-      this.logger.log('Ensuring directory exists...');
-      const client = await connectToTarget();
-      await ensureDirectory(client, directory);
-      this.logger.log('Creating new backup...');
-      const size = await this.createBackup(client, directory, FILE_PATHS);
-      this.logger.log('Cleanup up previous backups...');
-      const previousSizes = await cleanupDirectory(client, directory);
-      this.logger.log('Process completed successfully');
-      await client.end();
-
-      return { name: 'File', success: true, size, previousSizes };
-    } catch (error) {
-      this.logger.error(error);
-    }
-
-    return { name: 'File', success: false, size: -1, previousSizes: [] };
+  public constructor(
+    target: TargetService,
+    @Inject(ENVIRONMENT) private readonly environment: Environment,
+  ) {
+    super(target);
   }
 
-  private async createBackup(client: Client, directory: string, paths: string): Promise<number> {
-    const archive = archiver('zip');
+  protected isEnabled(): boolean {
+    return !!this.environment.file;
+  }
 
-    const targetFile = `${directory}/${generateFileName('zip')}`;
+  protected async createBackup(client: Client, targetFile: string): Promise<string[]> {
+    const paths = this.environment.file?.paths ?? [];
+    const missing = paths.filter(({ path }) => !existsSync(path));
+    const present = paths.filter(({ path }) => existsSync(path));
 
-    const output = client.createWriteStream(targetFile);
-
-    archive.on('warning', (err) => {
-      if (err.code === 'ENOENT') {
-        console.log('warning', err);
-      } else {
-        throw err;
-      }
-    });
-    archive.on('error', (err) => {
-      throw err;
-    });
-
-    for (const filePath of paths.split(',')) {
-      const [name, path] = filePath.split(':');
-      archive.directory(path, name);
+    if (present.length === 0) {
+      throw new Error(`None of the configured paths exists: ${paths.map(({ path }) => path).join(', ')}`);
     }
 
-    archive.finalize();
+    await uploadArchive(
+      client,
+      targetFile,
+      present.map(({ name, path }) => ({ directory: path, destination: name })),
+      this.logger,
+    );
 
-    await pipeline(archive, output);
-
-    output.end();
-
-    this.logger.log('Archive created successfully');
-
-    return getFileSize(client, targetFile);
+    return missing.map(({ name, path }) => `${name}: ${path} does not exist`);
   }
 }

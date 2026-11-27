@@ -1,58 +1,48 @@
 import { Logger } from '@nestjs/common';
-import { Transform } from 'stream';
+import { Transform, TransformCallback } from 'stream';
 
+/** Pass-through stream that logs how much data went through it, so long uploads show progress in the log. */
 export class ThroughputMeter extends Transform {
   private readonly logger = new Logger(ThroughputMeter.name);
 
-  private totalBytes: number;
-  private startTime: number;
-  private reportInterval: number;
-  private lastReportTime: number;
-  private intervalId: NodeJS.Timeout;
-  private lastBytesReported: number | null = null;
+  private totalBytes = 0;
+  private readonly startTime = Date.now();
+  private lastReportTime = this.startTime;
+  private lastBytesReported = 0;
+  private readonly intervalId: NodeJS.Timeout;
 
-  constructor(options: { reportInterval?: number } = {}) {
+  public constructor(options: { reportInterval?: number } = {}) {
     super();
-    this.totalBytes = 0;
-    this.startTime = Date.now();
-    this.reportInterval = options.reportInterval || 2000; // Report every 2 seconds
-    this.lastReportTime = this.startTime;
-
-    // Set up an interval to report progress
-    this.intervalId = setInterval(this.reportProgress.bind(this), this.reportInterval);
+    this.intervalId = setInterval(() => this.reportProgress(), options.reportInterval ?? 2000);
+    this.intervalId.unref();
   }
 
-  _transform(chunk: any, encoding: BufferEncoding, callback: (error?: Error | null) => void) {
+  public override _transform(chunk: Buffer | string, _encoding: BufferEncoding, callback: TransformCallback): void {
     this.totalBytes += chunk.length;
-    // Pass the chunk through immediately
-    this.push(chunk);
-    callback();
+    callback(null, chunk);
   }
 
-  _flush(callback: (error?: Error | null) => void) {
-    // Report final metrics when the stream ends
+  public override _flush(callback: TransformCallback): void {
     this.reportProgress();
-    // Clear the interval
     clearInterval(this.intervalId);
     callback();
   }
 
-  reportProgress() {
+  // Also reached when the pipeline fails, where _flush never runs.
+  public override _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
+    clearInterval(this.intervalId);
+    callback(error);
+  }
+
+  private reportProgress(): void {
     const currentTime = Date.now();
-    const elapsedTime = (currentTime - this.startTime) / 1000; // Time in seconds
-    const currentDuration = (currentTime - this.lastReportTime) / 1000; // Duration since last report
+    const elapsedSeconds = (currentTime - this.startTime) / 1000;
+    const secondsSinceLastReport = Math.max((currentTime - this.lastReportTime) / 1000, 0.001);
+    const totalMegabytes = this.totalBytes / (1024 * 1024);
+    const rate = (this.totalBytes - this.lastBytesReported) / (1024 * 1024) / secondsSinceLastReport;
 
-    // Calculate MB/s
-    const totalMB = this.totalBytes / (1024 * 1024);
+    this.logger.log(`Elapsed: ${elapsedSeconds.toFixed(2)}s, total: ${totalMegabytes.toFixed(2)} MB, rate: ${rate.toFixed(2)} MB/s`);
 
-    // Calculate the instantaneous rate since the last report
-    // This is more useful for real-time monitoring
-    const bytesSinceLastReport = this.totalBytes - (this.lastBytesReported || 0);
-    const rateMBps = bytesSinceLastReport / (1024 * 1024) / currentDuration;
-
-    this.logger.log(`Elapsed Time: ${elapsedTime.toFixed(2)}s, Total Data: ${totalMB.toFixed(2)} MB, Instantaneous Rate: ${rateMBps.toFixed(2)} MB/s`);
-
-    // Update state for the next report
     this.lastReportTime = currentTime;
     this.lastBytesReported = this.totalBytes;
   }

@@ -1,171 +1,119 @@
-/* eslint-disable no-console */
-import archiver from 'archiver';
-import { existsSync, mkdirSync, PathLike } from 'fs';
+import { uploadArchive } from '@helpers/archive.helper';
+import { ENVIRONMENT, Environment } from '@helpers/environment';
+import { errorMessage } from '@helpers/format.helper';
+import { getJson } from '@helpers/http.helper';
+import { Inject, Injectable, Logger } from '@nestjs/common';
+import { mkdirSync } from 'fs';
 import simpleGit from 'simple-git';
 import Client from 'ssh2-sftp-client';
 import { dirSync } from 'tmp';
+import { ArchiveSource } from './archive-source';
+import { TargetService } from './target.service';
 
-import { Injectable, Logger } from '@nestjs/common';
-import axios from 'axios';
-import { pipeline } from 'stream/promises';
-import { cleanupDirectory, connectToTarget, ensureDirectory, generateFileName, getFileSize } from '../helpers/helpers';
-import { Result } from '../helpers/result';
-import { ThroughputMeter } from '../helpers/throughput-meter';
+const PAGE_SIZE = 100;
+const MAX_PAGES = 1000;
 
+interface GitLabGroup {
+  id: number;
+  full_path: string;
+}
+
+interface GitLabProject {
+  path: string;
+  http_url_to_repo: string;
+}
+
+/** Clones every project of a GitLab group, including all subgroups, and uploads them as one archive. */
 @Injectable()
-export class GitLabService {
-  private readonly logger = new Logger(GitLabService.name);
+export class GitLabService extends ArchiveSource {
+  protected readonly logger = new Logger(GitLabService.name);
+  protected readonly name = 'GitLab';
+  protected readonly folder = 'gitlab';
+  protected readonly fileExtension = 'zip';
 
-  public async run(): Promise<Result | undefined> {
-    this.logger.log('Running backup process GITLAB...');
-
-    const { GITLAB_URL, GITLAB_GROUP_ID, GITLAB_ACCESS_TOKEN } = process.env;
-
-    if (!GITLAB_URL || !GITLAB_GROUP_ID || !GITLAB_ACCESS_TOKEN) {
-      this.logger.warn('GITLAB_URL, GITLAB_GROUP_ID or GITLAB_ACCESS_TOKEN is not set, skipping backup...');
-      return undefined;
-    }
-
-    const directory = `${process.env.TARGET_DIRECTORY}/gitlab`;
-
-    try {
-      this.logger.log('Ensuring directory exists...');
-      const client = await connectToTarget();
-      await ensureDirectory(client, directory);
-      this.logger.log('Creating new backup...');
-      const size = await this.createBackup(client, directory, GITLAB_URL, GITLAB_GROUP_ID, GITLAB_ACCESS_TOKEN);
-      this.logger.log('Cleanup up previous backups...');
-      const previousSizes = await cleanupDirectory(client, directory);
-      this.logger.log('Process completed successfully');
-      await client.end();
-
-      return { name: 'GitLab', success: true, size, previousSizes };
-    } catch (error) {
-      this.logger.error(error);
-    }
-
-    return { name: 'GitLab', success: false, size: -1, previousSizes: [] };
+  public constructor(
+    target: TargetService,
+    @Inject(ENVIRONMENT) private readonly environment: Environment,
+  ) {
+    super(target);
   }
 
-  private async createBackup(client: Client, directory: string, url: string, groupId: string, accessToken: string): Promise<number> {
-    const groups = await this.getGroups(url, groupId, accessToken);
-    const rootRepositories = await this.getRepositories(url, groupId, accessToken);
+  protected isEnabled(): boolean {
+    return !!this.environment.gitlab;
+  }
 
+  protected async createBackup(client: Client, targetFile: string): Promise<string[]> {
+    const { groupId, accessToken } = this.environment.gitlab as NonNullable<Environment['gitlab']>;
+
+    const problems: string[] = [];
+    let cloned = 0;
     const tmpDir = dirSync({ unsafeCleanup: true });
 
-    try {
-      const git = simpleGit();
-
-      this.logger.log(`Found ${rootRepositories.length} repositories. Cloning...`);
-
-      for (const repository of rootRepositories) {
+    const cloneAll = async (projects: GitLabProject[], directory: string): Promise<void> => {
+      mkdirSync(directory, { recursive: true });
+      for (const project of projects) {
+        this.logger.log(`Cloning ${directory}/${project.path}...`);
         try {
-          this.logger.log(`Cloning to ${tmpDir.name}/${repository.path}`);
-          await git.clone(repository.http_url_to_repo.replace('https://', `https://oauth2:${accessToken}@`), `${tmpDir.name}/${repository.path}`);
+          await this.clone(project.http_url_to_repo.replace('https://', `https://oauth2:${accessToken}@`), `${directory}/${project.path}`);
+          cloned += 1;
         } catch (error) {
-          this.logger.log(`Failed to clone ${tmpDir.name}/${repository.path}`);
+          problems.push(`${project.path}: ${errorMessage(error)}`);
         }
       }
+    };
 
-      this.logger.log(`Found ${groups.length} groups. Processing...`);
+    try {
+      const rootProjects = await this.listPages<GitLabProject>(`groups/${encodeURIComponent(groupId)}/projects`);
+      this.logger.log(`Found ${rootProjects.length} projects in the group. Cloning...`);
+      await cloneAll(rootProjects, tmpDir.name);
 
+      const groups = await this.listGroups(groupId);
+      this.logger.log(`Found ${groups.length} subgroups. Processing...`);
       for (const group of groups) {
-        const path = `${tmpDir.name}/${group.full_path}`;
+        const projects = await this.listPages<GitLabProject>(`groups/${group.id}/projects`);
+        this.logger.log(`Found ${projects.length} projects in ${group.full_path}. Cloning...`);
+        await cloneAll(projects, `${tmpDir.name}/${group.full_path}`);
+      }
 
-        this.createDirectory(path);
-
-        const repositories = await this.getRepositories(url, group.id, accessToken);
-
-        this.logger.log(`Found ${repositories.length} repositories. Cloning...`);
-
-        for (const repository of repositories) {
-          try {
-            this.logger.log(`Cloning ${path}/${repository.path}`);
-            await git.clone(repository.http_url_to_repo.replace('https://', `https://oauth2:${accessToken}@`), `${path}/${repository.path}`);
-          } catch (e) {
-            this.logger.log(e);
-          }
-        }
+      if (cloned === 0 && problems.length > 0) {
+        throw new Error(`No project could be cloned. First error: ${problems[0]}`);
       }
 
       this.logger.log('Creating archive...');
-
-      const archive = archiver('zip', { zlib: { level: 9 } });
-
-      const targetFile = `${directory}/${generateFileName('zip')}`;
-
-      const output = client.createWriteStream(targetFile, { highWaterMark: 1024 * 1024 * 100 });
-
-      archive.on('warning', (err) => {
-        if (err.code === 'ENOENT') {
-          this.logger.log('warning', err);
-        } else {
-          throw err;
-        }
-      });
-      archive.on('error', (err) => {
-        throw err;
-      });
-
-      archive.directory(tmpDir.name, false);
-      archive.finalize();
-
-      const throughputMeter = new ThroughputMeter({ reportInterval: 10000 });
-
-      await pipeline(archive, throughputMeter, output);
-
-      output.end();
-
-      this.logger.log('Archive created successfully');
-
-      return getFileSize(client, targetFile);
+      await uploadArchive(client, targetFile, [{ directory: tmpDir.name, destination: false }], this.logger, { level: 9 });
     } finally {
       tmpDir.removeCallback();
     }
+    return problems;
   }
 
-  private async getGroups(url: string, groupId: string, accessToken: string): Promise<any[]> {
-    const groups: any[] = [];
-
-    let total: number | undefined;
-    for (let i = 1; total === undefined || groups.length < total; i += 1) {
-      const groupRequest = await axios.get<any[]>(`https://${url}/api/v4/groups/${groupId}/subgroups?per_page=100&page=${i}`, {
-        headers: { 'PRIVATE-TOKEN': accessToken },
-      });
-      groups.push(...groupRequest.data);
-
-      total = groupRequest.headers['x-total'];
-    }
-
-    const temp = [];
+  /** All subgroups below a group, at any depth. */
+  protected async listGroups(groupId: string | number): Promise<GitLabGroup[]> {
+    const groups = await this.listPages<GitLabGroup>(`groups/${encodeURIComponent(String(groupId))}/subgroups`);
+    const nested: GitLabGroup[] = [];
     for (const group of groups) {
-      const subGroups = await this.getGroups(url, group.id, accessToken);
-      temp.push(...subGroups);
+      nested.push(...(await this.listGroups(group.id)));
     }
-    groups.push(...temp);
-
-    return groups;
+    return [...groups, ...nested];
   }
 
-  private async getRepositories(url: string, groupId: string, accessToken: string): Promise<any[]> {
-    const repositories: any[] = [];
-
-    let total: number | undefined;
-    for (let i = 1; total === undefined || repositories.length < total; i += 1) {
-      const repositoryRequest = await axios.get<any[]>(`https://${url}/api/v4/groups/${groupId}/projects?per_page=100&page=${i}`, {
-        headers: { 'PRIVATE-TOKEN': accessToken },
-      });
-      repositories.push(...repositoryRequest.data);
-
-      total = repositoryRequest.headers['x-total'];
+  /**
+   * Reads a paginated list. GitLab names the next page in `x-next-page` and leaves it empty on the last one; the
+   * `x-total` header the old code relied on is omitted for large lists.
+   */
+  protected async listPages<T>(path: string): Promise<T[]> {
+    const { url, accessToken } = this.environment.gitlab as NonNullable<Environment['gitlab']>;
+    const items: T[] = [];
+    let page = '1';
+    for (let requests = 0; page && requests < MAX_PAGES; requests += 1) {
+      const response = await getJson<T[]>(`https://${url}/api/v4/${path}?per_page=${PAGE_SIZE}&page=${page}`, { 'PRIVATE-TOKEN': accessToken });
+      items.push(...response.data);
+      page = response.headers.get('x-next-page') ?? '';
     }
-
-    return repositories;
+    return items;
   }
 
-  private createDirectory(path: PathLike): void {
-    if (!existsSync(path)) {
-      mkdirSync(path, { recursive: true });
-    }
+  protected async clone(url: string, directory: string): Promise<void> {
+    await simpleGit().clone(url, directory);
   }
 }
