@@ -12,46 +12,46 @@ import { RsyncService } from '../services/rsync.service';
 
 @Injectable()
 export class BackupScheduler {
-	private readonly logger = new Logger(BackupScheduler.name);
+  private readonly logger = new Logger(BackupScheduler.name);
 
-	public constructor(
-		private readonly fileService: FileService,
-		private readonly gitHubService: GitHubService,
-		private readonly gitLabService: GitLabService,
-		private readonly mongoDBService: MongoDBService,
-		private readonly rsyncService: RsyncService,
-		private readonly mailService: MailService,
-		private readonly healthService: HealthService
-	) {}
+  public constructor(
+    private readonly fileService: FileService,
+    private readonly gitHubService: GitHubService,
+    private readonly gitLabService: GitLabService,
+    private readonly mongoDBService: MongoDBService,
+    private readonly rsyncService: RsyncService,
+    private readonly mailService: MailService,
+    private readonly healthService: HealthService,
+  ) {}
 
-	@Cron(CronExpression.EVERY_DAY_AT_2AM)
-	public async run(): Promise<void> {
-		try {
-			const time = new Date().getTime();
-			this.logger.log('Running backup process...');
+  @Cron(CronExpression.EVERY_DAY_AT_2AM)
+  public async run(): Promise<void> {
+    try {
+      const time = new Date().getTime();
+      this.logger.log('Running backup process...');
 
-			const results: (Result | undefined)[] = [];
+      const results: (Result | undefined)[] = [];
 
-			results.push(await this.fileService.run());
-			results.push(await this.gitHubService.run());
-			results.push(await this.gitLabService.run());
-			results.push(await this.mongoDBService.run());
-			results.push(...(await this.rsyncService.run()));
+      results.push(await this.fileService.run());
+      results.push(await this.gitHubService.run());
+      results.push(await this.gitLabService.run());
+      results.push(await this.mongoDBService.run());
+      results.push(...(await this.rsyncService.run()));
 
-			const health = await this.healthService.run();
+      const health = await this.healthService.run();
 
-			const duration = new Date().getTime() - time;
+      const duration = new Date().getTime() - time;
 
-			this.logger.log(`Process completed in ${msToTime(duration)}`);
+      this.logger.log(`Process completed in ${msToTime(duration)}`);
 
-			await this.mailService.sendResultMail(
-				results.filter((r): r is Result => !!r),
-				health,
-				duration
-			);
-		} catch (e) {
-			console.log(e);
-			this.logger.error('Error during backup process', e);
-		}
-	}
+      await this.mailService.sendResultMail(
+        results.filter((r): r is Result => !!r),
+        health,
+        duration,
+      );
+    } catch (e) {
+      console.log(e);
+      this.logger.error('Error during backup process', e);
+    }
+  }
 }

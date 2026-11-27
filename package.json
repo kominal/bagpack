@@ -1,0 +1,22 @@
+{
+  "name": "bagpack",
+  "version": "1.0.0",
+  "description": "Kominal Bagpack: nightly backups of files, GitHub, GitLab, MongoDB and rsync sources to an SFTP target.",
+  "type": "commonjs",
+  "scripts": {
+    "update": "git pull && npm install --force && npm run install:all",
+    "install:all": "npm run install:backend-core",
+    "install:backend-core": "npm --prefix backend-core install",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^25.9.3",
+    "eslint": "^10.5.0",
+    "prettier": "^3.8.4",
+    "typescript": "^6.0.3"
+  }
+}

@@ -12,21 +12,21 @@ import { MongoDBService } from './services/mongodb.service';
 import { RsyncService } from './services/rsync.service';
 
 export const moduleDefinition = {
-	imports: [
-		ConfigModule.forRoot(),
-		MailerModule.forRoot({
-			transport: process.env.MAIL_CONNECTION_STRING || 'smtps://user@example.com:topsecret@smtp.example.com',
-		}),
-		ScheduleModule.forRoot(),
-	],
-	providers: [BackupScheduler, FileService, GitHubService, GitLabService, MongoDBService, RsyncService, MailService, HealthService],
+  imports: [
+    ConfigModule.forRoot(),
+    MailerModule.forRoot({
+      transport: process.env.MAIL_CONNECTION_STRING || 'smtps://user@example.com:topsecret@smtp.example.com',
+    }),
+    ScheduleModule.forRoot(),
+  ],
+  providers: [BackupScheduler, FileService, GitHubService, GitLabService, MongoDBService, RsyncService, MailService, HealthService],
 };
 
 @Module(moduleDefinition)
 export class AppModule implements OnApplicationBootstrap {
-	public constructor(private readonly backupScheduler: BackupScheduler) {}
+  public constructor(private readonly backupScheduler: BackupScheduler) {}
 
-	async onApplicationBootstrap(): Promise<void> {
-		await this.backupScheduler.run();
-	}
+  async onApplicationBootstrap(): Promise<void> {
+    await this.backupScheduler.run();
+  }
 }
