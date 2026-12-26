@@ -1,6 +1,8 @@
 import { selectBackupsToDelete, sortBackups } from '@helpers/backup-file.helper';
 import { runCommand } from '@helpers/command.helper';
 import { ENVIRONMENT, Environment } from '@helpers/environment';
+import { errorMessage } from '@helpers/format.helper';
+import { isConnectFailure, isTemporaryFailure, withRetry } from '@helpers/retry.helper';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { writeFileSync } from 'fs';
 import Client from 'ssh2-sftp-client';
@@ -33,31 +35,34 @@ export class TargetService {
     return `${this.environment.target.username}@${this.environment.target.host}`;
   }
 
-  /** Opens an SFTP connection for the duration of `action` and closes it whatever happens. */
+  /**
+   * Opens an SFTP connection for the duration of `action` and closes it whatever happens. Only connecting is repeated
+   * after a dropped connection, never `action`: it may have written something already.
+   */
   public async withClient<T>(action: (client: Client) => Promise<T>): Promise<T> {
-    const { host, port, username, privateKey, hostKey } = this.environment.target;
-    const client = new Client();
-    const [keyType, expectedKey] = hostKey ? hostKey.split(' ') : [];
-
     this.warnAboutMissingHostKey();
-    await client.connect({
-      host,
-      port,
-      username,
-      privateKey,
-      keepaliveInterval: 10000,
-      ...(hostKey
-        ? {
-            algorithms: { serverHostKey: hostKeyAlgorithms(keyType) as never },
-            hostVerifier: (key: Buffer): boolean => key.toString('base64') === expectedKey,
-          }
-        : {}),
-    });
+    const client = await withRetry(
+      () => this.connect(),
+      isTemporaryFailure,
+      (error, delayMs) => this.logRetry(error, delayMs),
+    );
     try {
       return await action(client);
     } finally {
       await client.end().catch(() => undefined);
     }
+  }
+
+  /**
+   * Runs a local program that connects to the target through the OpenSSH client (ssh, rsync), again if the connection
+   * was dropped before the login: sshd turns away random connections while many others wait to log in (MaxStartups).
+   */
+  public runConnecting(command: string, args: string[]): Promise<string> {
+    return withRetry(
+      () => runCommand(command, args),
+      isConnectFailure,
+      (error, delayMs) => this.logRetry(error, delayMs),
+    );
   }
 
   /** Options for the OpenSSH client: port and host key policy. */
@@ -77,7 +82,7 @@ export class TargetService {
 
   /** Runs a command on the target. The command is parsed by the remote shell, so quote its arguments with `shellQuote`. */
   public runRemote(command: string): Promise<string> {
-    return runCommand('ssh', [...this.sshOptions(), this.address, command]);
+    return this.runConnecting('ssh', [...this.sshOptions(), this.address, command]);
   }
 
   public async ensureDirectory(client: Client, directory: string): Promise<void> {
@@ -118,6 +123,35 @@ export class TargetService {
     }
 
     return previousSizes;
+  }
+
+  private async connect(): Promise<Client> {
+    const { host, port, username, privateKey, hostKey } = this.environment.target;
+    const [keyType, expectedKey] = hostKey ? hostKey.split(' ') : [];
+    const client = new Client();
+    try {
+      await client.connect({
+        host,
+        port,
+        username,
+        privateKey,
+        keepaliveInterval: 10000,
+        ...(hostKey
+          ? {
+              algorithms: { serverHostKey: hostKeyAlgorithms(keyType) as never },
+              hostVerifier: (key: Buffer): boolean => key.toString('base64') === expectedKey,
+            }
+          : {}),
+      });
+    } catch (error) {
+      await client.end().catch(() => undefined);
+      throw error;
+    }
+    return client;
+  }
+
+  private logRetry(error: unknown, delayMs: number): void {
+    this.logger.warn(`Connection to the target failed, next attempt in ${delayMs / 1000} s: ${errorMessage(error)}`);
   }
 
   private warnAboutMissingHostKey(): void {

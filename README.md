@@ -49,6 +49,12 @@ Paths of the File and Rsync sources are paths inside the container, so mount the
 
 The rsync mirror is never pruned: a file deleted at the source stays in `sync/`.
 
+## Dropped connections
+
+An SSH server turns away random connections while many others wait to log in (`MaxStartups`), which happens to any server
+that is open to the internet. Bagpack then tries again up to five times (after 5, 15, 30, 60 and 120 seconds). A refused
+login or a wrong host key is not repeated.
+
 ## Retention
 
 After a successful backup, each source keeps

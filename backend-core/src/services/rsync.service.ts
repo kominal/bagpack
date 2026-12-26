@@ -1,5 +1,4 @@
 import { generateBackupFileName } from '@helpers/backup-file.helper';
-import { runCommand } from '@helpers/command.helper';
 import { ENVIRONMENT, Environment, NamedPath } from '@helpers/environment';
 import { describeError, errorMessage, shellQuote } from '@helpers/format.helper';
 import { Result } from '@models/result.model';
@@ -51,7 +50,7 @@ export class RsyncService {
 
     this.logger.log(`Syncing ${path}...`);
     // rsync splits the -e value at spaces itself; none of the options contains one.
-    await runCommand('rsync', ['-e', `ssh ${this.target.sshOptions().join(' ')}`, '-az', path, `${this.target.address}:${targetSyncPath}`]);
+    await this.target.runConnecting('rsync', ['-e', `ssh ${this.target.sshOptions().join(' ')}`, '-az', path, `${this.target.address}:${targetSyncPath}`]);
 
     if (syncOnly) {
       return { success: true, size: 0, previousSizes: [] };

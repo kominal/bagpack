@@ -21,6 +21,7 @@ Single-app repo: NestJS job in `backend-core/`. Part of the `kominal/workspace` 
 - **No shell.** Local programs run through `helpers/command.helper.ts` with argument arrays. Commands for the target are parsed by its shell: quote with `shellQuote`.
 - **No credentials in logs or mails.** Errors go through `describeError`/`errorMessage`, which redact `scheme://credentials@`.
 - **rsync runs without `--delete`**: with `RSYNC__MODE=SYNC_ONLY` the mirror is the only copy.
+- **Retries only before the login** (`helpers/retry.helper.ts`). Connecting is repeated, the work on an open connection never is. ssh and rsync go through `TargetService.runConnecting`.
 - **Host key.** With `TARGET_HOST_KEY` both ssh2 (`hostVerifier`) and the OpenSSH client (generated known_hosts file) pin it; without it nothing is verified and a warning is logged.
 
 ## Commands
